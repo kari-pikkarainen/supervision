@@ -40,6 +40,10 @@ def _count_dtype(pixels: int) -> type[np.floating]:
     return np.float32 if pixels <= _FLOAT32_EXACT_PIXELS else np.float64
 
 
+#: Rows of compact masks whose boxes are compared at once.
+_COMPACT_BLOCK_ROWS = 128
+
+
 def _use_packed(*masks: npt.NDArray[Any]) -> bool:
     """Tell whether the bit-packed overlap path applies to the given masks.
 
@@ -522,23 +526,20 @@ def _box_overlap_float64(
             np.float64
         )
 
-        x_min_inter = np.empty((count_true, count_det), dtype=np.float64)
-        x_max_inter = np.empty_like(x_min_inter)
-        y_min_inter = np.empty_like(x_min_inter)
-        y_max_inter = np.empty_like(x_min_inter)
+        # One scratch array serves both axes, and the width becomes the area, so three
+        # pairwise arrays are alive at most.
+        area_inter = np.minimum(x_max_true[:, None], x_max_det[None, :])
+        scratch = np.maximum(x_min_true[:, None], x_min_det[None, :])
+        np.subtract(area_inter, scratch, out=area_inter)  # inter_w
+        np.clip(area_inter, 0.0, None, out=area_inter)
 
-        np.maximum(x_min_true[:, None], x_min_det[None, :], out=x_min_inter)
-        np.minimum(x_max_true[:, None], x_max_det[None, :], out=x_max_inter)
-        np.maximum(y_min_true[:, None], y_min_det[None, :], out=y_min_inter)
-        np.minimum(y_max_true[:, None], y_max_det[None, :], out=y_max_inter)
+        inter_h = np.minimum(y_max_true[:, None], y_max_det[None, :])
+        np.maximum(y_min_true[:, None], y_min_det[None, :], out=scratch)
+        np.subtract(inter_h, scratch, out=inter_h)
+        np.clip(inter_h, 0.0, None, out=inter_h)
 
-        # we reuse x_max_inter and y_max_inter to store inter_w and inter_h
-        np.subtract(x_max_inter, x_min_inter, out=x_max_inter)  # inter_w
-        np.subtract(y_max_inter, y_min_inter, out=y_max_inter)  # inter_h
-        np.clip(x_max_inter, 0.0, None, out=x_max_inter)
-        np.clip(y_max_inter, 0.0, None, out=y_max_inter)
-
-        area_inter = x_max_inter * y_max_inter  # inter_w * inter_h
+        np.multiply(area_inter, inter_h, out=area_inter)
+        del scratch, inter_h
 
         area_true = (x_max_true - x_min_true) * (y_max_true - y_min_true)
         area_det = (x_max_det - x_min_det) * (y_max_det - y_min_det)
@@ -1265,40 +1266,43 @@ def _compact_mask_intersections(
     x2b: npt.NDArray[np.int32] = bboxes_b[:, 2]
     y2b: npt.NDArray[np.int32] = bboxes_b[:, 3]
 
-    # Pairwise intersection bounding box — shape (N1, N2).
-    ix1: npt.NDArray[np.int32] = np.maximum(x1a[:, None], x1b[None, :])
-    iy1: npt.NDArray[np.int32] = np.maximum(y1a[:, None], y1b[None, :])
-    ix2: npt.NDArray[np.int32] = np.minimum(x2a[:, None], x2b[None, :])
-    iy2: npt.NDArray[np.int32] = np.minimum(y2a[:, None], y2b[None, :])
-    bbox_overlap: npt.NDArray[np.bool_] = (ix1 <= ix2) & (iy1 <= iy2)
-
     # Keep only the active row and the columns needed by later rows.
     crops_b: dict[int, npt.NDArray[np.bool_]] = {}
-    for row in np.flatnonzero(bbox_overlap.any(axis=1)):
-        idx_a = int(row)
-        first_col = idx_a + 1 if upper_triangle else 0
-        matching_b = np.flatnonzero(bbox_overlap[idx_a, first_col:])
-        crop_a = crops_b.pop(idx_a, None) if upper_triangle else None
-        if len(matching_b) == 0:
-            continue
-        if crop_a is None:
-            crop_a = masks_true.crop(idx_a)
-        ox_a, oy_a = int(x1a[idx_a]), int(y1a[idx_a])
-        for col in matching_b:
-            idx_b = first_col + int(col)
-            crop_b = crops_b.get(idx_b)
-            if crop_b is None:
-                crop_b = masks_detection.crop(idx_b)
-                crops_b[idx_b] = crop_b
+    for start in range(0, len(x1a), _COMPACT_BLOCK_ROWS):
+        stop = start + _COMPACT_BLOCK_ROWS
+        # Pairwise intersection boxes, for a block of rows to bound the memory.
+        ix1: npt.NDArray[np.int32] = np.maximum(x1a[start:stop, None], x1b[None, :])
+        iy1: npt.NDArray[np.int32] = np.maximum(y1a[start:stop, None], y1b[None, :])
+        ix2: npt.NDArray[np.int32] = np.minimum(x2a[start:stop, None], x2b[None, :])
+        iy2: npt.NDArray[np.int32] = np.minimum(y2a[start:stop, None], y2b[None, :])
+        bbox_overlap: npt.NDArray[np.bool_] = (ix1 <= ix2) & (iy1 <= iy2)
 
-            lx1 = int(ix1[idx_a, idx_b])
-            ly1 = int(iy1[idx_a, idx_b])
-            lx2 = int(ix2[idx_a, idx_b]) + 1
-            ly2 = int(iy2[idx_a, idx_b]) + 1
-            sub_a = crop_a[ly1 - oy_a : ly2 - oy_a, lx1 - ox_a : lx2 - ox_a]
-            ox_b, oy_b = int(x1b[idx_b]), int(y1b[idx_b])
-            sub_b = crop_b[ly1 - oy_b : ly2 - oy_b, lx1 - ox_b : lx2 - ox_b]
-            yield idx_a, idx_b, int(np.count_nonzero(sub_a & sub_b))
+        for row in np.flatnonzero(bbox_overlap.any(axis=1)):
+            block_row = int(row)
+            idx_a = start + block_row
+            first_col = idx_a + 1 if upper_triangle else 0
+            matching_b = np.flatnonzero(bbox_overlap[block_row, first_col:])
+            crop_a = crops_b.pop(idx_a, None) if upper_triangle else None
+            if len(matching_b) == 0:
+                continue
+            if crop_a is None:
+                crop_a = masks_true.crop(idx_a)
+            ox_a, oy_a = int(x1a[idx_a]), int(y1a[idx_a])
+            for col in matching_b:
+                idx_b = first_col + int(col)
+                crop_b = crops_b.get(idx_b)
+                if crop_b is None:
+                    crop_b = masks_detection.crop(idx_b)
+                    crops_b[idx_b] = crop_b
+
+                lx1 = int(ix1[block_row, idx_b])
+                ly1 = int(iy1[block_row, idx_b])
+                lx2 = int(ix2[block_row, idx_b]) + 1
+                ly2 = int(iy2[block_row, idx_b]) + 1
+                sub_a = crop_a[ly1 - oy_a : ly2 - oy_a, lx1 - ox_a : lx2 - ox_a]
+                ox_b, oy_b = int(x1b[idx_b]), int(y1b[idx_b])
+                sub_b = crop_b[ly1 - oy_b : ly2 - oy_b, lx1 - ox_b : lx2 - ox_b]
+                yield idx_a, idx_b, int(np.count_nonzero(sub_a & sub_b))
 
 
 def _mask_iou_batch_split(
@@ -1356,6 +1360,7 @@ def _packed_mask_iou_batch(
     detection_area: npt.NDArray[np.floating],
     detection_columns: npt.NDArray[np.intp],
     block_rows: int,
+    symmetric: bool = False,
 ) -> npt.NDArray[np.floating]:
     """Internal function.
 
@@ -1379,6 +1384,8 @@ def _packed_mask_iou_batch(
             reduced to them. Passing them lets a chunked caller reduce the
             detections once instead of once per chunk.
         block_rows: Rows of `true_words` intersected per step.
+        symmetric: Whether both sets hold the same masks in the same order, so
+            pairs outside the diagonal blocks are counted once and mirrored.
 
     Returns:
         Pairwise overlap of shape `(N, M)`.
@@ -1392,10 +1399,14 @@ def _packed_mask_iou_batch(
         (len(true_words), len(detection_words)), dtype=count_dtype
     )
     for start in range(0, len(true_words), block_rows):
-        block = true_words[start : start + block_rows]
-        intersection_area[start : start + block_rows] = _count_pixels(
-            block[:, None, :] & detection_words[None, :, :]
+        stop = start + block_rows
+        first = start if symmetric else 0
+        counts = _count_pixels(
+            true_words[start:stop, None, :] & detection_words[None, first:, :]
         )
+        intersection_area[start:stop, first:] = counts
+        if symmetric:
+            intersection_area[stop:, start:stop] = counts[:, block_rows:].T
 
     return _overlap_from_areas(
         intersection_area, masks_true_area, detection_area, overlap_metric
@@ -1563,6 +1574,8 @@ def _mask_iou_batch_packed(
     detection_bytes = fixed_bytes + block_rows * row_temp_bytes
     step = max((limit_bytes - detection_bytes - output_bytes) // per_true_row, 1)
 
+    # A single block holds every pair anyway, so there would be nothing to mirror.
+    symmetric = packed_true is not None and block_rows < true_count <= step
     result = np.empty((true_count, detection_count), dtype=float)
     for chunk_start in range(0, true_count, step):
         chunk_end = min(chunk_start + step, true_count)
@@ -1578,6 +1591,7 @@ def _mask_iou_batch_packed(
             detection_area,
             detection_columns,
             block_rows,
+            symmetric,
         )
     return result
 

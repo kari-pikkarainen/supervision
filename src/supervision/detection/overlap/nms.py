@@ -385,6 +385,25 @@ def _soft_nms_decay_from_iou_matrix(
     return decayed
 
 
+def _class_groups_for_nms(
+    boxes: npt.NDArray[np.number], categories: npt.NDArray[np.number]
+) -> list[npt.NDArray[np.intp]] | None:
+    """Split indices by class, or return `None` when one matrix is the better choice.
+
+    Integer boxes stay together: whether they need exact arithmetic depends on all of
+    them.
+    """
+    if len(boxes) < 128 or not np.issubdtype(boxes.dtype, np.floating):
+        return None
+    _, inverse, counts = np.unique(categories, return_inverse=True, return_counts=True)
+    # Each group costs a call, so grouping pays only when it skips enough pairs.
+    skipped_pairs = len(boxes) ** 2 - int(np.sum(counts**2))
+    if skipped_pairs < len(counts) * 5000:
+        return None
+    order = np.argsort(inverse, kind="stable")
+    return np.split(order, np.cumsum(counts)[:-1])
+
+
 def _box_non_max_suppression_from_arrays(
     boxes: npt.NDArray[np.number],
     scores: npt.NDArray[np.number],
@@ -396,8 +415,18 @@ def _box_non_max_suppression_from_arrays(
     _validate_iou_threshold(iou_threshold)
     sort_index, sorted_categories = _sort_for_nms(scores, categories)
     sorted_boxes = boxes[sort_index]
-    ious = box_iou_batch(sorted_boxes, sorted_boxes, overlap_metric)
-    keep = _nms_loop_from_iou_matrix(ious, sorted_categories, iou_threshold)
+    groups = _class_groups_for_nms(sorted_boxes, sorted_categories)
+    if groups is None:
+        ious = box_iou_batch(sorted_boxes, sorted_boxes, overlap_metric)
+        keep = _nms_loop_from_iou_matrix(ious, sorted_categories, iou_threshold)
+    else:
+        keep = np.ones(len(sorted_boxes), dtype=bool)
+        for group in groups:
+            group_boxes = sorted_boxes[group]
+            ious = box_iou_batch(group_boxes, group_boxes, overlap_metric)
+            keep[group] = _nms_loop_from_iou_matrix(
+                ious, sorted_categories[group], iou_threshold
+            )
     result: npt.NDArray[np.bool_] = keep[sort_index.argsort()]
     return result
 

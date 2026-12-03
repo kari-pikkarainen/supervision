@@ -2312,3 +2312,62 @@ class TestSoftNmsRescoringOrder:
 
         assert result[0] == 0.9
         assert np.all(result[1:] == -np.inf)
+
+
+class TestBoxNonMaxSuppressionByClass:
+    """NMS on large inputs compares boxes within each class only."""
+
+    @pytest.mark.parametrize("class_count", [1, 2, 10, 400])
+    @pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int64])
+    def test_matches_one_matrix_for_all_classes(
+        self, class_count: int, dtype: type[np.generic], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Splitting by class keeps the same boxes as one matrix, including ties."""
+        rng = np.random.default_rng(0)
+        corners = rng.uniform(0, 400, size=(400, 2))
+        boxes: np.ndarray = np.hstack([corners, corners + 60]).astype(dtype)
+        scores = np.round(rng.random(400), 1)
+        categories = rng.integers(0, class_count, size=400)
+
+        result = nms_module._box_non_max_suppression_from_arrays(
+            boxes, scores, categories
+        )
+        monkeypatch.setattr(nms_module, "_class_groups_for_nms", lambda *_: None)
+        expected = nms_module._box_non_max_suppression_from_arrays(
+            boxes, scores, categories
+        )
+
+        np.testing.assert_array_equal(result, expected)
+
+    @pytest.mark.parametrize(
+        ("count", "class_count", "dtype", "expected"),
+        [
+            pytest.param(400, 10, np.float32, 10, id="large-float"),
+            pytest.param(127, 2, np.float32, None, id="small"),
+            pytest.param(400, 1, np.float32, None, id="single-class"),
+            pytest.param(200, 100, np.float32, None, id="many-small-classes"),
+            pytest.param(400, 10, np.int64, None, id="integer-boxes"),
+        ],
+    )
+    def test_splits_only_where_safe_and_useful(
+        self,
+        count: int,
+        class_count: int,
+        dtype: type[np.generic],
+        expected: int | None,
+    ) -> None:
+        """Only large floating inputs with several sizable classes are split."""
+        boxes: np.ndarray = np.zeros((count, 4), dtype=dtype)
+
+        groups = nms_module._class_groups_for_nms(boxes, np.arange(count) % class_count)
+
+        assert (None if groups is None else len(groups)) == expected
+
+    def test_stays_together_when_one_class_dominates(self) -> None:
+        """One large class leaves too few skippable pairs to be worth splitting."""
+        categories = np.zeros(200, dtype=int)
+        categories[:5] = 1
+
+        groups = nms_module._class_groups_for_nms(np.zeros((200, 4)), categories)
+
+        assert groups is None

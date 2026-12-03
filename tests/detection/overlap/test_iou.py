@@ -8,6 +8,7 @@ from contextlib import AbstractContextManager
 from contextlib import ExitStack as DoesNotRaise
 
 import numpy as np
+import numpy.typing as npt
 import pytest
 
 from supervision.detection.overlap import iou
@@ -31,6 +32,7 @@ from supervision.detection.overlap.nms import (
     mask_non_max_merge,
     oriented_box_non_max_merge,
 )
+from supervision.detection.shapes.compact_mask import CompactMask
 from tests.helpers import _generate_random_boxes
 
 
@@ -1794,3 +1796,73 @@ class TestOverlapFilterKeepAll:
         result = OverlapFilter.list()
 
         assert result == ["keep_all", "non_max_suppression", "non_max_merge"]
+
+
+def _random_masks(count: int) -> npt.NDArray[np.bool_]:
+    """Return random square masks, one of them empty."""
+    rng = np.random.default_rng(0)
+    masks = np.zeros((count, 64, 72), dtype=bool)
+    for mask in masks:
+        x, y = rng.integers(0, 44, size=2)
+        mask[y : y + 20, x : x + 20] = rng.random((20, 20)) > 0.2
+    masks[count // 2] = False
+    return masks
+
+
+class TestPackedMaskSelfOverlap:
+    """Packed masks compared with themselves count each pair once."""
+
+    @pytest.mark.skipif(
+        not hasattr(np, "bitwise_count"), reason="packed masks need NumPy 2.0"
+    )
+    @pytest.mark.parametrize("overlap_metric", list(OverlapMetric))
+    @pytest.mark.parametrize("memory_limit", [1, 2, 64])
+    @pytest.mark.parametrize("block_bytes", [1, 20_000, 10**9])
+    @pytest.mark.parametrize("count", [1, 2, 130])
+    def test_matches_comparison_with_a_copy(
+        self,
+        overlap_metric: OverlapMetric,
+        memory_limit: int,
+        block_bytes: int,
+        count: int,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Mirrored pairs equal counted pairs, for any block and chunk size."""
+        monkeypatch.setattr(iou, "_PACKED_BLOCK_BYTES", block_bytes)
+        masks = _random_masks(count)
+
+        result = iou._mask_iou_batch_packed(masks, masks, overlap_metric, memory_limit)
+        expected = iou._mask_iou_batch_packed(
+            masks, masks.copy(), overlap_metric, memory_limit
+        )
+
+        np.testing.assert_array_equal(result, expected)
+
+
+class TestCompactMaskBlocks:
+    """Compact masks are compared in blocks of rows."""
+
+    @pytest.mark.parametrize("block_rows", [1, 7, 129, 130])
+    @pytest.mark.parametrize("same", [True, False])
+    def test_block_size_does_not_change_pairs(
+        self, block_rows: int, same: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Every block size yields the same pairs, counts and order."""
+        dense = _random_masks(130)
+        boxes = np.tile([0.0, 0.0, 71.0, 63.0], (130, 1))
+        boxes[:, :2] = np.arange(130)[:, None] % 40
+        boxes[:, 2] = boxes[:, 0] + 25
+        masks = CompactMask.from_dense(dense, boxes, dense.shape[1:])
+        other = masks if same else masks[:50]
+
+        monkeypatch.setattr(iou, "_COMPACT_BLOCK_ROWS", 1000)
+        expected = list(
+            iou._compact_mask_intersections(masks, other, upper_triangle=same)
+        )
+        monkeypatch.setattr(iou, "_COMPACT_BLOCK_ROWS", block_rows)
+        result = list(
+            iou._compact_mask_intersections(masks, other, upper_triangle=same)
+        )
+
+        assert any(count for _, _, count in expected)
+        assert result == expected
