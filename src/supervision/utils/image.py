@@ -596,6 +596,16 @@ def _overlay_image(
     if overlay_crop.ndim == 3 and overlay_crop.shape[2] == 4:
         alpha = overlay_crop[:, :, 3]
         overlay_crop = overlay_crop[:, :, :3]
+    if (
+        alpha is not None
+        and alpha.size
+        and alpha.min() == 255
+        and roi.ndim == 3
+        and roi.shape[2] == 4
+    ):
+        # Opaque pixels replace the scene, so there is nothing to blend.
+        roi[..., :3], roi[..., 3] = overlay_crop, 255
+        return image
     if roi.ndim == 3 and roi.shape[2] == 4 and alpha is not None:
         alpha_f32 = alpha.astype(np.float32)[..., None] / 255.0
         image[y_min:y_max, x_min:x_max] = _composite_over_bgra(

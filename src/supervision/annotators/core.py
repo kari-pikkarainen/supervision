@@ -1,6 +1,6 @@
 import importlib
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from functools import lru_cache, partial
 from math import sqrt
 from types import ModuleType
@@ -50,6 +50,7 @@ from supervision.draw.utils import (
     _draw_antialiased,
     _draw_shapes,
     _Shape,
+    _touched_region,
     draw_polygon,
     draw_rounded_rectangle,
     draw_text,
@@ -617,6 +618,8 @@ def _paint_masks_by_area(
     color_lookup: ColorLookup | npt.NDArray[np.int_],
     collect_union: bool = False,
     canvas_origin: tuple[int, int] = (0, 0),
+    order=None,
+    boxes=None,
 ) -> npt.NDArray[np.bool_] | None:
     """Paint each detection's mask into `canvas` in descending-area order.
 
@@ -654,7 +657,9 @@ def _paint_masks_by_area(
     compact_mask = masks if isinstance(masks, CompactMask) else None
     origin_x, origin_y = canvas_origin
     canvas_h, canvas_w = canvas.shape[:2]
-    for detection_idx in np.flip(np.argsort(detections.area)):
+    if order is None:
+        order = np.flip(np.argsort(detections.area))
+    for detection_idx in order:
         pixel_value = _color_for_canvas(
             _resolve_detection_color(
                 color=color,
@@ -664,6 +669,15 @@ def _paint_masks_by_area(
             ).as_bgr(),
             canvas,
         )
+        box = None if boxes is None else boxes[detection_idx]
+        if boxes is not None and (
+            box is None
+            or box[0] >= origin_x + canvas_w
+            or box[2] <= origin_x
+            or box[1] >= origin_y + canvas_h
+            or box[3] <= origin_y
+        ):
+            continue
         if compact_mask is not None:
             x1 = int(compact_mask.offsets[detection_idx, 0])
             y1 = int(compact_mask.offsets[detection_idx, 1])
@@ -692,6 +706,17 @@ def _paint_masks_by_area(
                 ] |= crop_slice
         else:
             mask = np.asarray(masks[detection_idx], dtype=bool)
+            if box is not None:
+                # The caller's canvas holds the whole box.
+                x1, y1, x2, y2 = box
+                crop = mask[y1:y2, x1:x2]
+                part = np.s_[
+                    y1 - origin_y : y2 - origin_y, x1 - origin_x : x2 - origin_x
+                ]
+                canvas[part][crop] = pixel_value
+                if union is not None:
+                    union[part] |= crop
+                continue
             mask = mask[origin_y : origin_y + canvas_h, origin_x : origin_x + canvas_w]
             # Restrict indexing to the mask's tight foreground bbox so dense masks
             # avoid scanning the entire canvas per detection.
@@ -1065,6 +1090,55 @@ class ColorAnnotator(BaseAnnotator):
         return scene
 
 
+def _mask_boxes(masks, shape):
+    """Return the box `(x1, y1, x2, y2)` of each mask, or `None` for an empty one."""
+    if isinstance(masks, CompactMask):
+        height, width = shape
+        return [
+            (x1, y1, min(x2 + 1, width), min(y2 + 1, height))
+            for x1, y1, x2, y2 in masks.bbox_xyxy.tolist()
+        ]
+    boxes = []
+    for mask in masks:
+        mask = np.asarray(mask, dtype=bool)
+        rows = np.asarray(mask.any(axis=1))
+        if not rows.any():
+            boxes.append(None)
+            continue
+        y1, y2 = int(rows.argmax()), len(rows) - int(rows[::-1].argmax())
+        columns = np.asarray(mask[y1:y2].any(axis=0))
+        x1, x2 = int(columns.argmax()), len(columns) - int(columns[::-1].argmax())
+        boxes.append((x1, y1, x2, y2))
+    return boxes
+
+
+def _halo_regions(boxes, shape, pad):
+    """Return disjoint regions that hold the boxes grown by `pad`."""
+    height, width = shape
+    regions = []
+    for box in boxes:
+        if box is None:
+            continue
+        x1, y1, x2, y2 = box
+        x1, y1 = max(x1 - pad, 0), max(y1 - pad, 0)
+        x2, y2 = min(x2 + pad, width), min(y2 + pad, height)
+        # Halos that meet are blurred together, so merge overlapping regions. A merged
+        # region is larger, so it is compared with all the others again.
+        while True:
+            hits = [
+                o
+                for o in regions
+                if x1 < o[2] and o[0] < x2 and y1 < o[3] and o[1] < y2
+            ]
+            if not hits:
+                break
+            regions = [o for o in regions if o not in hits]
+            x1, y1 = min([x1] + [o[0] for o in hits]), min([y1] + [o[1] for o in hits])
+            x2, y2 = max([x2] + [o[2] for o in hits]), max([y2] + [o[3] for o in hits])
+        regions.append((x1, y1, x2, y2))
+    return regions
+
+
 class HaloAnnotator(BaseAnnotator):
     """A class for drawing Halos on an image using provided detections.
 
@@ -1146,29 +1220,56 @@ class HaloAnnotator(BaseAnnotator):
             return scene
         if detections.mask is None:
             return scene
-        colored_mask = np.zeros_like(scene, dtype=np.uint8)
-        fmask = _paint_masks_by_area(
-            colored_mask,
-            detections,
-            self.color,
-            self.color_lookup if custom_color_lookup is None else custom_color_lookup,
-            collect_union=True,
+        lookup = (
+            self.color_lookup if custom_color_lookup is None else custom_color_lookup
         )
-        assert fmask is not None  # collect_union=True always returns an array
-
-        # OpenCV drops a singleton channel axis; restore the scene's layout.
-        colored_mask = cv2.blur(
-            colored_mask, (self.kernel_size, self.kernel_size)
-        ).reshape(scene.shape)
-        colored_mask[fmask] = 0
-        if colored_mask.ndim == 2 or colored_mask.shape[2] == 1:
-            gray = colored_mask.reshape(scene.shape[:2])
-        else:
-            gray = cv2.cvtColor(colored_mask, cv2.COLOR_BGR2GRAY)
-        gray_max = gray.max()
+        height, width = scene.shape[:2]
+        order = np.flip(np.argsort(detections.area))
+        regions = [(0, 0, width, height)]
+        boxes = None
+        if detections.mask.shape[1:] == (height, width):
+            boxes = _mask_boxes(detections.mask, (height, width))
+            separate = _halo_regions(
+                boxes, (height, width), max(self.kernel_size, 0) + 2
+            )
+            area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in separate)
+            if 0 < 2 * area < width * height:
+                regions = separate
+        layers = []
+        for x1, y1, x2, y2 in regions:
+            region = scene[y1:y2, x1:x2]
+            colored_mask = np.zeros_like(region, dtype=np.uint8)
+            fmask = _paint_masks_by_area(
+                colored_mask,
+                detections,
+                self.color,
+                lookup,
+                collect_union=True,
+                canvas_origin=(x1, y1),
+                order=order,
+                boxes=boxes,
+            )
+            assert fmask is not None  # collect_union=True always returns an array
+            # OpenCV drops a singleton channel axis; restore the scene's layout.
+            colored_mask = cv2.blur(
+                colored_mask, (self.kernel_size, self.kernel_size)
+            ).reshape(region.shape)
+            colored_mask[fmask] = 0
+            if colored_mask.ndim == 2 or colored_mask.shape[2] == 1:
+                gray = colored_mask.reshape(region.shape[:2])
+            else:
+                gray = cv2.cvtColor(colored_mask, cv2.COLOR_BGR2GRAY)
+            layers.append((region, colored_mask, gray))
+        # The brightest halo of the whole scene scales all of them.
+        gray_max = max((gray.max() for _, _, gray in layers), default=0)
         if gray_max == 0:
             # no halo to draw (e.g. empty masks); leave the scene untouched
             return scene
+        for region, colored_mask, gray in layers:
+            self._blend(region, colored_mask, gray, gray_max)
+        return scene
+
+    def _blend(self, scene, colored_mask, gray, gray_max):
         # Blend in horizontal row strips to avoid allocating full-frame float64
         # 3-channel temporaries while preserving exact arithmetic and skipping
         # rows with zero halo intensity.
@@ -1200,7 +1301,6 @@ class HaloAnnotator(BaseAnnotator):
                     blended_strip[translucent] = composited[translucent]
                 blended_strip[..., 3][~translucent] = 255
             scene[start:stop] = blended_strip
-        return scene
 
 
 class EllipseAnnotator(BaseAnnotator):
@@ -1910,7 +2010,13 @@ class LabelAnnotator(_BaseLabelAnnotator):
                 bounded = self.text_scale >= 0 and line.isascii()
                 yield (
                     (*region, margin, False) if bounded else None,
-                    partial(self._draw_text_line, line, (text_x, text_y), text_color),
+                    partial(
+                        self._draw_text_line,
+                        line,
+                        (text_x, text_y),
+                        text_color,
+                        extent=(*region, margin) if bounded else None,
+                    ),
                 )
 
                 current_y += text_h + self.text_padding  # Move to next line position
@@ -1951,6 +2057,7 @@ class LabelAnnotator(_BaseLabelAnnotator):
         color: Color,
         image: npt.NDArray[np.uint8],
         offset: tuple[int, int],
+        extent: tuple[Iterable[float], Iterable[float], int] | None = None,
     ) -> None:
         """Draw one text line on `image`, whose top-left pixel is at `offset`.
 
@@ -1963,13 +2070,26 @@ class LabelAnnotator(_BaseLabelAnnotator):
 
             ```
         """
+        x_shift, y_shift = offset
+        # Compositing needs a coverage buffer, so keep it to what the glyphs touch.
+        if extent is not None and image.ndim == 3 and image.shape[2] == 4:
+            box = _touched_region(*extent)
+            if box is not None:
+                height, width = image.shape[:2]
+                x_min, y_min = max(box[0] - x_shift, 0), max(box[1] - y_shift, 0)
+                x_max = min(box[2] - x_shift, width)
+                y_max = min(box[3] - y_shift, height)
+                if x_min >= x_max or y_min >= y_max:
+                    return
+                image = image[y_min:y_max, x_min:x_max]
+                x_shift, y_shift = x_shift + x_min, y_shift + y_min
         _draw_antialiased(
             image,
             color.as_bgr(),
             lambda canvas, bgr: cv2.putText(
                 canvas,
                 line,
-                (origin[0] - offset[0], origin[1] - offset[1]),
+                (origin[0] - x_shift, origin[1] - y_shift),
                 CV2_FONT,
                 self.text_scale,
                 bgr,
@@ -3804,13 +3924,29 @@ class CropAnnotator(BaseAnnotator):
         ).astype(np.int32)
         # Snapshot before the loop so later crops are taken from the original image,
         # not a scene already annotated by earlier iterations (overlapping-box case).
-        source_scene = scene.copy()
+        # Saving only the crops is cheaper, unless together they are large.
+        areas = np.prod(
+            np.maximum(clipped_xyxy[:, 2:] - clipped_xyxy[:, :2], 0),
+            axis=1,
+            dtype=np.int64,
+        )
+        if 2 * areas.sum() < image_height * image_width:
+            crops = [
+                crop_image(image=scene, xyxy=xyxy).copy() if area else None
+                for xyxy, area in zip(clipped_xyxy, areas)
+            ]
+        else:
+            source_scene = scene.copy()
+            crops = [
+                crop_image(image=source_scene, xyxy=xyxy) if area else None
+                for xyxy, area in zip(clipped_xyxy, areas)
+            ]
 
         for idx, (xyxy, anchor) in enumerate(zip(clipped_xyxy, anchors)):
             crop_x1, crop_y1, crop_x2, crop_y2 = xyxy
             if crop_x2 <= crop_x1 or crop_y2 <= crop_y1:
                 continue
-            crop = crop_image(image=source_scene, xyxy=xyxy)
+            crop = crops[idx]
             resized_crop = scale_image(image=crop, scale_factor=self.scale_factor)
             crop_wh = resized_crop.shape[1], resized_crop.shape[0]
             (x1, y1), (x2, y2) = self.calculate_crop_coordinates(
