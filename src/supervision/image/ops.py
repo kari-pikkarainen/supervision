@@ -137,7 +137,7 @@ def _composite_over_bgra(
 
 
 #: Share of a region the mask may cover for
-#: :func:`~supervision.image.ops._composite_masked_over_bgra` to composite only the
+#: :func:`~supervision.image.ops._composite_bands_over_bgra` to composite only the
 #: masked pixels. Indexing them costs time and 16 bytes per pixel, so above about a
 #: quarter of the region compositing it whole is as fast, unlike plain fills, which
 #: switch at half of the frame.
@@ -205,12 +205,11 @@ def _composite_masked_over_bgra(
 ) -> None:
     """Composite `overlay` over a BGRA scene in place where `mask` is set.
 
-    The composite leaves pixels with zero alpha unchanged, so when `mask` covers
-    less than :data:`~supervision.image.ops._MASKED_COMPOSITE_COVERAGE` of the
-    scene only its pixels are composited, which keeps the float temporaries to the
-    mask's size. Otherwise, or when
+    The composite leaves pixels with zero alpha unchanged, so the masked pixels are
+    composited in bands, see
+    :func:`~supervision.image.ops._composite_bands_over_bgra`. When
     :func:`~supervision.image.ops._composites_pixel_by_pixel` rejects the scene or
-    opacity, the whole scene is composited.
+    opacity, the whole scene is composited at once.
 
     Args:
         scene: BGRA region of shape `(H, W, 4)`, modified in place.
@@ -230,29 +229,15 @@ def _composite_masked_over_bgra(
 
         ```
     """
-    covered = np.count_nonzero(mask)
     # A read-only scene keeps raising on the whole-scene write below.
-    if (
-        covered >= _MASKED_COMPOSITE_COVERAGE * mask.size
-        or not _composites_pixel_by_pixel(scene, opacity)
-        or (covered == 0 and not scene.flags.writeable)
-    ):
+    if not scene.flags.writeable or not _composites_pixel_by_pixel(scene, opacity):
         alpha = _opacity_alpha(scene.shape[:2], opacity, where=mask)
         scene[:] = _composite_over_bgra(scene, overlay, alpha)
         return
-    if covered == 0:
-        # No pixel would change, and OpenCV 5.0 returns None for an empty pixel set.
-        return
-    rows, cols = np.nonzero(mask)
-    # The pixels form an (N, 1) image, and an all-True mask gives their alpha the
-    # same float type as the whole-scene path, so the results match bit for bit.
-    pixels = scene[rows, cols][:, None]
-    alpha = _opacity_alpha(
-        pixels.shape[:2], opacity, where=np.ones(pixels.shape[:2], dtype=bool)
-    )
-    scene[rows, cols] = _composite_over_bgra(
-        pixels, overlay[rows, cols][:, None], alpha
-    )[:, 0]
+    # An all-True mask gives alpha the same float type as the whole-scene path, so
+    # the results match bit for bit.
+    alpha = _opacity_alpha((1, 1), opacity, where=np.ones((1, 1), dtype=bool))
+    _composite_bands_over_bgra(scene, overlay, mask, alpha)
 
 
 #: Rows composited at a time by

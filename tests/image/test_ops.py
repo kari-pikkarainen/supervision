@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tracemalloc
 from collections.abc import Callable
 from functools import partial
 from inspect import unwrap
@@ -19,6 +20,7 @@ from supervision.image.ops import (
     _clip_xyxy_to_size,
     _color_for_canvas,
     _composite_bands_over_bgra,
+    _composite_masked_over_bgra,
     _composite_over_bgra,
     _keep_single_channel_axis,
     _match_overlay_to_scene_channels,
@@ -1423,3 +1425,40 @@ class TestCompositeBandsOverBgra:
         assert shapes == [(32, 10, 4)]
         assert (scene[mask] != 200).any(axis=1).all()
         assert (scene[~mask] == 200).all()
+
+
+class TestCompositeMaskedOverBgra:
+    """Verify compositing a mask over a BGRA scene in place."""
+
+    def test_covering_mask_needs_no_frame_sized_floats(self) -> None:
+        """A mask over the whole scene takes less memory than the scene itself."""
+        scene = np.full((1000, 1000, 4), 200, dtype=np.uint8)
+        overlay = np.zeros((1000, 1000, 3), dtype=np.uint8)
+        mask = np.ones((1000, 1000), dtype=bool)
+
+        tracemalloc.start()
+        try:
+            _composite_masked_over_bgra(scene, overlay, mask, 0.5)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+        assert (scene == (88, 88, 88, 228)).all()
+        assert peak < scene.nbytes
+
+    @pytest.mark.parametrize("opacity", [0.3, np.float64(0.3), 1])
+    def test_matches_compositing_the_whole_scene(self, opacity: float) -> None:
+        """Every opacity type keeps the bits of compositing the scene at once."""
+        rng = np.random.default_rng(0)
+        scene = rng.integers(0, 256, (70, 50, 4), dtype=np.uint8)
+        overlay = rng.integers(0, 256, (70, 50, 3), dtype=np.uint8)
+        mask = np.zeros((70, 50), dtype=bool)
+        mask[:40, 5:45] = True
+        mask[60, ::9] = True
+        expected = _composite_over_bgra(
+            scene, overlay, _opacity_alpha((70, 50), opacity, where=mask)
+        )
+
+        _composite_masked_over_bgra(scene, overlay, mask, opacity)
+
+        np.testing.assert_array_equal(scene, expected)
